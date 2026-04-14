@@ -1,0 +1,2 @@
+linea_punteada
+linea_solida

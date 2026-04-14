@@ -1,0 +1,9 @@
+path: c:/xampp/htdocs/torneo/line_network/dataset
+train: images/train
+val: images/val
+
+nc: 3
+names:
+  0: linea_punteada
+  1: linea_solida
+  2: crosswalk

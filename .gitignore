@@ -1,3 +1,20 @@
+# Ignorar pesos pesados de PyTorch
+*.jpg
+*.jpeg
+*.png
+
+# Ignorar datasets completos de imágenes
+ds1/
+ds2/
+
+# Ignorar resultados de entrenamiento y caché
+runs/
+__pycache__/
+
+# Puedes dejar los modelos de OpenVINO si pesan poco (menos de 50MB) 
+# y los necesitas para que tu script funcione directo desde el repo.
+
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

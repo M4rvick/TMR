@@ -1,0 +1,15 @@
+names:
+- crosswalk
+- dotted_line
+- line
+- traffic_sign
+nc: 4
+roboflow:
+  license: CC BY 4.0
+  project: line-wftpv
+  url: https://universe.roboflow.com/catsneezews-iqs8j/line-wftpv/dataset/7
+  version: 7
+  workspace: catsneezews-iqs8j
+test: ../test/images
+train: ../train/images
+val: ../valid/images
