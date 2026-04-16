@@ -1,154 +1,125 @@
-import cv2
-import time
-import concurrent.futures
-import socket
-import json
+import cv2, time, socket, json, concurrent.futures
 import numpy as np
-
 from trial_receptor import ReceptorVideo
-from trial_elements import DetectorObjetos
 from trial_lanes import DetectorCarriles
 from trial_pid import PIDController
 from trial_pid_tuner import PIDTuner
-from trial_birdseye import VistaPajaro   # ← descomentar si se usa vista de pajaro
 
-# ── Configuración de red ──────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────
+# CONFIGURACIÓN
+# ─────────────────────────────────────────────────────────────────────
 RASPBERRY_IP    = "192.168.100.10"
 PUERTO_COMANDOS = 5001
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
-# ── PID y Tuner ───────────────────────────────────────────────────────────────
-# Empieza con todo en 0 y ajusta desde los sliders en pista
-pid   = PIDController(kp=0.0, ki=0.0, kd=0.0,
-                      servo_centro=95, servo_min=50, servo_max=130)
+pid   = PIDController(kp=0.0, ki=0.0, kd=0.0, servo_centro=95, servo_min=50, servo_max=130)
 tuner = PIDTuner(pid, vel_crucero=0, vel_curva=0, vel_brusco=0)
 tuner.iniciar()
 
-# ── Vista de pajaro (opcional) ────────────────────────────────────────────────
-USAR_BIRDSEYE = True
-if USAR_BIRDSEYE:
-    birdseye = VistaPajaro()
-    birdseye.calibrar(np.float32([
-        [150, 400], [490, 400],   # puntos superiores izq/der en frame real
-        [580, 480], [ 60, 480],   # puntos inferiores der/izq en frame real
-    ]))
+# ─────────────────────────────────────────────────────────────────────
+# VARIABLES DE ESTADO & TIEMPOS
+# ─────────────────────────────────────────────────────────────────────
+ESTADO_VEHICULO = {"fase": "NORMAL", "inicio": 0.0, "dist_frontal": 100.0}
+TIMES = {"CRUCE_ESPERA": 5.0, "REBASE_GIRO": 1.5, "REBASE_AVANCE": 2.0}
 
-# ─────────────────────────────────────────────────────────────────────────────
-def enviar_comando(angulo_servo, velocidad):
-    """Envía comando JSON a la Raspberry Pi."""
-    comando = {"servo": angulo_servo, "velocidad": velocidad}
-    sock.sendto(json.dumps(comando).encode(), (RASPBERRY_IP, PUERTO_COMANDOS))
+def enviar_comando(angulo, velocidad, accion):
+    cmd = {"servo": int(angulo), "velocidad": int(velocidad), "accion": accion}
+    sock.sendto(json.dumps(cmd).encode(), (RASPBERRY_IP, PUERTO_COMANDOS))
 
-def calcular_velocidad(error, vel_crucero, vel_curva, vel_brusco):
-    """
-    Velocidad adaptativa según magnitud del error lateral:
-      |error| < 0.2  → vel_crucero (recta)
-      |error| < 0.5  → vel_curva   (curva suave)
-      |error| >= 0.5 → vel_brusco  (curva cerrada)
-    """
-    abs_err = abs(error)
-    if abs_err < 0.2:
-        return vel_crucero
-    elif abs_err < 0.5:
-        return vel_curva
-    else:
-        return vel_brusco
+def calcular_velocidad(error, v_c, v_crv, v_b):
+    ae = abs(error)
+    if ae < 0.2: return v_c
+    if ae < 0.5: return v_crv
+    return v_b
 
-# ─────────────────────────────────────────────────────────────────────────────
 def main():
-    print("=== SISTEMA DE SEGUIMIENTO - SOLO LÍNEAS SÓLIDAS ===")
-    print("Sliders: Kp, Ki, Kd, velocidades y offset de carril")
-    print("Tecla 'p': imprime configuración actual en consola")
-    print("Tecla 'r': reinicia el integrador del PID")
-    print("Tecla 'q': salir")
-
-    receptor       = ReceptorVideo(puerto=5000)
+    print("=== SEGUIMIENTO + CROSSWALK + REBASE ===")
+    print("Teclas: 'O'=Simular Rebase | 'R'=Reset PID | 'Q'=Salir")
+    
+    receptor = ReceptorVideo(puerto=5000)
     receptor.iniciar()
-
-    detector_objs  = DetectorObjetos()
-    detector_lanes = DetectorCarriles()
-
+    detector = DetectorCarriles()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 
     while True:
         ret, frame = receptor.leer()
-
-        # Sin frame: mantener ventana responsiva
         if not ret or frame is None:
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q'):
-                break
-            time.sleep(0.01)
-            continue
+            if cv2.waitKey(1) & 0xFF == ord('q'): break
+            time.sleep(0.01); continue
 
-        # ── Vista de pájaro (opcional) ────────────────────────────────────────
-        # frame_proc = birdseye.transformar(frame) if USAR_BIRDSEYE else frame
-        frame_proc = frame
-
-        # ── Percepción en paralelo ────────────────────────────────────────────
-        f_objs  = executor.submit(detector_objs.procesar,  frame_proc)
-        f_lanes = executor.submit(detector_lanes.procesar, frame_proc)
-        detecciones_objs = f_objs.result()
-        estado_carriles  = f_lanes.result()
-
-        # ── Leer sliders del tuner ────────────────────────────────────────────
+        f_obj = executor.submit(detector.procesar, frame)
+        estado = f_obj.result()
         vels = tuner.leer_sliders()
-        VEL_CRUCERO = vels["vel_crucero"]
-        VEL_CURVA   = vels["vel_curva"]
-        VEL_BRUSCO  = vels["vel_brusco"]
+        if "offset_carril" in vels: detector.OFFSET_CARRIL = vels["offset_carril"]
 
-        # Propagar offset al detector (ajustable en vivo desde el tuner)
-        if "offset_carril" in vels:
-            detector_lanes.OFFSET_CARRIL = vels["offset_carril"]
+        # ── LÓGICA DE ESTADO ─────────────────────────────────────
+        angulo, vel, accion = pid.servo_centro, 0, "NORMAL"
+        ahora = time.monotonic()
+        h = frame.shape[0]
 
-        # ── Control PID ───────────────────────────────────────────────────────
-        error  = estado_carriles.get("lateral_error", 0.0)
-        angulo = pid.calcular(-error)   # servo_centro + salida_pid, saturado a [50,130]
+        cw = estado.get("crosswalk", {})
+        cw_cerca = cw.get("detected", False) and cw.get("cy", 0) > h * 0.65
 
-        # ── Velocidad adaptativa ──────────────────────────────────────────────
-        vel = calcular_velocidad(error, VEL_CRUCERO, VEL_CURVA, VEL_BRUSCO)
+        # Transiciones
+        if ESTADO_VEHICULO["fase"] == "NORMAL":
+            if cw_cerca:
+                ESTADO_VEHICULO["fase"], ESTADO_VEHICULO["inicio"] = "CRUCE", ahora
+                print("[ESTADO] Crosswalk cerca. Deteniendo e intermitentes...")
+            elif ESTADO_VEHICULO["dist_frontal"] < 15.0 or cv2.waitKey(1) & 0xFF == ord('o'):
+                ESTADO_VEHICULO["fase"], ESTADO_VEHICULO["inicio"] = "REBASE_IZQ", ahora
+                print("[ESTADO] Obstáculo <15cm / Tecla 'O'. Iniciando rebase...")
 
-        # ── Guardar estado para HUD ───────────────────────────────────────────
-        est = pid.estado()
-        tuner.guardar_estado(error, angulo, vel,
-                             p=est.get("P", 0.0),
-                             i=est.get("I", 0.0),
-                             d=est.get("D", 0.0))
+        elif ESTADO_VEHICULO["fase"] == "CRUCE":
+            accion, angulo, vel = "INTERMITENTE", pid.servo_centro, 0
+            if ahora - ESTADO_VEHICULO["inicio"] >= TIMES["CRUCE_ESPERA"]:
+                ESTADO_VEHICULO["fase"] = "NORMAL"
+                print("[ESTADO] Cruce completado.")
 
-        # ── Enviar comando ────────────────────────────────────────────────────
-        enviar_comando(angulo, vel)
+        elif ESTADO_VEHICULO["fase"] == "REBASE_IZQ":
+            accion = "IZQUIERDA"
+            angulo = pid.servo_centro + 25
+            vel = vels.get("vel_curva", 1500)
+            if ahora - ESTADO_VEHICULO["inicio"] >= TIMES["REBASE_GIRO"]:
+                ESTADO_VEHICULO["fase"], ESTADO_VEHICULO["inicio"] = "REBASE_AVANCE", ahora
 
-        # ── Visualización ─────────────────────────────────────────────────────
-        # Siempre anotamos sobre el frame original (no el transformado)
-        frame_anotado = detector_objs.dibujar_debug(frame, detecciones_objs)
-        frame_anotado = detector_lanes.dibujar_debug(frame_anotado, estado_carriles)
-        frame_anotado = tuner.dibujar_hud(frame_anotado)
+        elif ESTADO_VEHICULO["fase"] == "REBASE_AVANCE":
+            accion = "IZQUIERDA"  # Mantener direccional izquierda
+            angulo = pid.servo_centro
+            vel = vels.get("vel_crucero", 1800)
+            if ahora - ESTADO_VEHICULO["inicio"] >= TIMES["REBASE_AVANCE"]:
+                ESTADO_VEHICULO["fase"], ESTADO_VEHICULO["inicio"] = "REBASE_DER", ahora
 
-        cv2.putText(frame_anotado, f"Error: {error:+.3f}",
-                    (10, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-        cv2.putText(frame_anotado, f"Kp={pid.kp:.1f} Ki={pid.ki:.2f} Kd={pid.kd:.1f}"
-                                   f"  ->  Servo: {angulo} deg",
-                    (10, 150), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+        elif ESTADO_VEHICULO["fase"] == "REBASE_DER":
+            accion = "DERECHA"
+            angulo = pid.servo_centro - 25
+            vel = vels.get("vel_curva", 1500)
+            if ahora - ESTADO_VEHICULO["inicio"] >= TIMES["REBASE_GIRO"]:
+                ESTADO_VEHICULO["fase"] = "NORMAL"
+                pid.reset()
+                print("[ESTADO] Rebase completado. Volviendo a carril.")
 
-        cv2.imshow("Vision Vehiculo - Lineas Solidas", frame_anotado)
+        # Modo NORMAL: PID + Velocidad
+        if ESTADO_VEHICULO["fase"] == "NORMAL":
+            error = estado.get("lateral_error", 0.0)
+            angulo = pid.calcular(-error)
+            vel = calcular_velocidad(error, vels["vel_crucero"], vels["vel_curva"], vels["vel_brusco"])
 
-        # ── Teclado ───────────────────────────────────────────────────────────
+        enviar_comando(angulo, vel, accion)
+
+        # ── HUD & TECLADO ─────────────────────────────────────────
+        frame_a = detector.dibujar_debug(frame, estado)
+        frame_a = tuner.dibujar_hud(frame_a)
+        cv2.putText(frame_a, f"ESTADO: {ESTADO_VEHICULO['fase']}", (10, 190), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        cv2.putText(frame_a, f"Dist: {ESTADO_VEHICULO['dist_frontal']:.1f} cm", (10, 220), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        cv2.imshow("Vision Vehiculo", frame_a)
+
         key = cv2.waitKey(1) & 0xFF
-        if key == ord('q'):
-            print("[SISTEMA] Salida solicitada.")
-            break
-        elif key == ord('p'):
-            tuner.imprimir_config()
-        elif key == ord('r'):
-            pid.reset()
-            print("[PID] Integrador reiniciado.")
+        if key == ord('q'): break
+        elif key == ord('r'): pid.reset()
 
-    # ── Limpieza ──────────────────────────────────────────────────────────────
-    enviar_comando(95, 0)   # dejar servo centrado y motor parado al salir
-    receptor.detener()
-    executor.shutdown(wait=False)
-    cv2.destroyAllWindows()
-    sock.close()
+    enviar_comando(95, 0, "NORMAL")
+    receptor.detener(); executor.shutdown(wait=False)
+    cv2.destroyAllWindows(); sock.close()
     print("[SISTEMA] Apagado limpio.")
 
 if __name__ == "__main__":
