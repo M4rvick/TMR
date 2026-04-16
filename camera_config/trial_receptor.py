@@ -16,26 +16,21 @@ class ReceptorVideo:
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "protocol_whitelist;file,rtp,udp|fflags;nobuffer|analyzeduration;1|probesize;32"
         
         self.url = f"udp://@0.0.0.0:{puerto}"
-        print(f"[RECEPTOR] Conectando a telemetría en {self.url}...")
+        self.puerto = puerto
+        print(f"[RECEPTOR] Preparado para conectar telemetría en {self.url}...")
         
-        self.cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+        self.cap = None
         self.frame_actual = None
         self.ret = False
         self.activo = False
         self.lock = threading.Lock() # Protege la memoria entre los dos hilos
-        
-        if not self.cap.isOpened():
-            print(f"[RECEPTOR-ERROR] No se pudo abrir el puerto {puerto}. ¿La Pi está transmitiendo?")
-        else:
-            print("[RECEPTOR] Enlace de video establecido.")
 
     def iniciar(self):
         """Arranca el motor de captura en un hilo paralelo."""
-        if self.cap.isOpened():
-            self.activo = True
-            hilo = threading.Thread(target=self._bucle_captura, daemon=True)
-            hilo.start()
-            print("[RECEPTOR] Motor asíncrono iniciado. Listo para servir frames.")
+        self.activo = True
+        hilo = threading.Thread(target=self._bucle_captura, daemon=True)
+        hilo.start()
+        print("[RECEPTOR] Motor asíncrono iniciado. Buscando feed de video...")
         return self
 
     def _bucle_captura(self):
@@ -44,8 +39,15 @@ class ReceptorVideo:
         Este bucle pelea con la tarjeta de red constantemente.
         Su único trabajo es mantener self.frame_actual actualizado.
         """
+        print(f"[RECEPTOR] (Hilo Secundario) Abriendo conexión en {self.url}...")
+        self.cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+        if not self.cap.isOpened():
+           print(f"[RECEPTOR-ERROR] Falló la apertura en el puerto {self.puerto}.")
+        else:
+           print("[RECEPTOR] ¡Enlace de video en vivo establecido!")
+
         while self.activo:
-            if self.cap.isOpened():
+            if self.cap and self.cap.isOpened():
                 ret, frame = self.cap.read()
                 
                 # Usamos el Lock para evitar que el hilo principal lea 
@@ -76,6 +78,6 @@ class ReceptorVideo:
         """Apaga los motores de red de forma segura."""
         self.activo = False
         time.sleep(0.1)  # Le damos un respiro al hilo para que termine su ciclo
-        if self.cap.isOpened():
+        if self.cap and self.cap.isOpened():
             self.cap.release()
         print("[RECEPTOR] Enlace de video cerrado limpiamente.")

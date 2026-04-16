@@ -11,7 +11,8 @@ class DetectorObjetos:
     def __init__(self, modelo_path=None):
         if modelo_path is None:
             base_dir = os.path.dirname(os.path.abspath(__file__))
-            modelo_path = os.path.join(base_dir, "..", "yolov8n_openvino_model")
+            # Ahora usamos el modelo Small que exportamos
+            modelo_path = os.path.join(base_dir, "..", "yolov8s_openvino_model")
             
         print(f"[INFO] Cargando modelo YOLO desde: {modelo_path}")
         self.model = YOLO(modelo_path)
@@ -24,7 +25,8 @@ class DetectorObjetos:
         }
         
         # Umbral de confianza mínimo para dar por válido un objeto
-        self.umbral_confianza = 0.6
+        # Reducido a 0.45 porque NPU a veces disminuye ligeramente el "score" reportado
+        self.umbral_confianza = 0.45
 
     def procesar(self, frame, device="intel:NPU"):
         """

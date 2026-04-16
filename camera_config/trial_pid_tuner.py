@@ -29,7 +29,7 @@ KI_MAX   = 100    # ÷100 → 0.00 - 1.00
 KD_MAX   = 300    # ÷10 → 0.0 - 30.0
 VEL_MAX  = 100
 
-VENTANA  = "── PID Tuner ──"
+VENTANA  = "PID Tuner"
 
 
 def _noop(_):
@@ -70,12 +70,13 @@ class PIDTuner:
         ki_init = int(self.pid.ki * 100)
         kd_init = int(self.pid.kd * 10)
 
-        cv2.createTrackbar("Kp  (÷10)",    VENTANA, kp_init,        KP_MAX,  _noop)
-        cv2.createTrackbar("Ki  (÷100)",   VENTANA, ki_init,        KI_MAX,  _noop)
-        cv2.createTrackbar("Kd  (÷10)",    VENTANA, kd_init,        KD_MAX,  _noop)
+        cv2.createTrackbar("Kp  (/10)",    VENTANA, kp_init,        KP_MAX,  _noop)
+        cv2.createTrackbar("Ki  (/100)",   VENTANA, ki_init,        KI_MAX,  _noop)
+        cv2.createTrackbar("Kd  (/10)",    VENTANA, kd_init,        KD_MAX,  _noop)
         cv2.createTrackbar("Vel crucero",  VENTANA, self.vel_crucero, VEL_MAX, _noop)
         cv2.createTrackbar("Vel curva",    VENTANA, self.vel_curva,   VEL_MAX, _noop)
         cv2.createTrackbar("Vel brusco",   VENTANA, self.vel_brusco,  VEL_MAX, _noop)
+        cv2.createTrackbar("Offset carril px", VENTANA, 100, 300, _noop)
 
         print(f"[PID Tuner] Ventana lista. Valores iniciales: "
               f"Kp={self.pid.kp} Ki={self.pid.ki} Kd={self.pid.kd}")
@@ -87,11 +88,11 @@ class PIDTuner:
         Llama esto una vez por frame.
 
         Returns:
-            dict con vel_crucero, vel_curva, vel_brusco actualizados.
+            dict con vel_crucero, vel_curva, vel_brusco, offset_carril actualizados.
         """
-        kp_raw = cv2.getTrackbarPos("Kp  (÷10)",   VENTANA)
-        ki_raw = cv2.getTrackbarPos("Ki  (÷100)",  VENTANA)
-        kd_raw = cv2.getTrackbarPos("Kd  (÷10)",   VENTANA)
+        kp_raw = cv2.getTrackbarPos("Kp  (/10)",   VENTANA)
+        ki_raw = cv2.getTrackbarPos("Ki  (/100)",  VENTANA)
+        kd_raw = cv2.getTrackbarPos("Kd  (/10)",   VENTANA)
 
         self.pid.kp = round(kp_raw / 10.0, 1)
         self.pid.ki = round(ki_raw / 100.0, 2)
@@ -101,10 +102,14 @@ class PIDTuner:
         self.vel_curva   = cv2.getTrackbarPos("Vel curva",   VENTANA)
         self.vel_brusco  = cv2.getTrackbarPos("Vel brusco",  VENTANA)
 
+        # --- AGREGAR ESTA LÍNEA ---
+        offset = cv2.getTrackbarPos("Offset carril px", VENTANA)
+
         return {
             "vel_crucero": self.vel_crucero,
             "vel_curva":   self.vel_curva,
             "vel_brusco":  self.vel_brusco,
+            "offset_carril": offset,
         }
 
     # ─────────────────────────────────────────────────────────────────────────

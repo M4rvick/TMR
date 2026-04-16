@@ -3,122 +3,153 @@ import time
 import concurrent.futures
 import socket
 import json
+import numpy as np
 
 from trial_receptor import ReceptorVideo
-from trial_elements import DetectorObjetos 
+from trial_elements import DetectorObjetos
 from trial_lanes import DetectorCarriles
 from trial_pid import PIDController
 from trial_pid_tuner import PIDTuner
+from trial_birdseye import VistaPajaro   # ← descomentar si se usa vista de pajaro
 
-# Configuración de red
-RASPBERRY_IP = "172.26.163.250"
+# ── Configuración de red ──────────────────────────────────────────────────────
+RASPBERRY_IP    = "192.168.100.10"
 PUERTO_COMANDOS = 5001
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
-# Inicializar PID y tuner (aunque usaremos solo la ganancia KP del PID)
-pid = PIDController(kp=25.0, ki=0.5, kd=8.0)
-tuner = PIDTuner(pid, vel_crucero=18, vel_curva=18, vel_brusco=20)
+# ── PID y Tuner ───────────────────────────────────────────────────────────────
+# Empieza con todo en 0 y ajusta desde los sliders en pista
+pid   = PIDController(kp=0.0, ki=0.0, kd=0.0,
+                      servo_centro=95, servo_min=50, servo_max=130)
+tuner = PIDTuner(pid, vel_crucero=0, vel_curva=0, vel_brusco=0)
 tuner.iniciar()
 
-def enviar_comando(angulo_servo, velocidad):
-    """Envía comando JSON a la Raspberry Pi"""
-    comando = {"servo": angulo_servo, "velocidad": velocidad}
-    mensaje = json.dumps(comando).encode()
-    sock.sendto(mensaje, (RASPBERRY_IP, PUERTO_COMANDOS))
-    print(f"[ENVÍO] servo={angulo_servo}°, vel={velocidad}%")
+# ── Vista de pajaro (opcional) ────────────────────────────────────────────────
+USAR_BIRDSEYE = True
+if USAR_BIRDSEYE:
+    birdseye = VistaPajaro()
+    birdseye.calibrar(np.float32([
+        [150, 400], [490, 400],   # puntos superiores izq/der en frame real
+        [580, 480], [ 60, 480],   # puntos inferiores der/izq en frame real
+    ]))
 
+# ─────────────────────────────────────────────────────────────────────────────
+def enviar_comando(angulo_servo, velocidad):
+    """Envía comando JSON a la Raspberry Pi."""
+    comando = {"servo": angulo_servo, "velocidad": velocidad}
+    sock.sendto(json.dumps(comando).encode(), (RASPBERRY_IP, PUERTO_COMANDOS))
+
+def calcular_velocidad(error, vel_crucero, vel_curva, vel_brusco):
+    """
+    Velocidad adaptativa según magnitud del error lateral:
+      |error| < 0.2  → vel_crucero (recta)
+      |error| < 0.5  → vel_curva   (curva suave)
+      |error| >= 0.5 → vel_brusco  (curva cerrada)
+    """
+    abs_err = abs(error)
+    if abs_err < 0.2:
+        return vel_crucero
+    elif abs_err < 0.5:
+        return vel_curva
+    else:
+        return vel_brusco
+
+# ─────────────────────────────────────────────────────────────────────────────
 def main():
-    print("=== SISTEMA CON CONTROL PROPORCIONAL ===")
-    print("Ajusta KP en los trackbars para cambiar la sensibilidad del volante")
-    print("Tecla 'p': imprime configuración actual")
+    print("=== SISTEMA DE SEGUIMIENTO - SOLO LÍNEAS SÓLIDAS ===")
+    print("Sliders: Kp, Ki, Kd, velocidades y offset de carril")
+    print("Tecla 'p': imprime configuración actual en consola")
+    print("Tecla 'r': reinicia el integrador del PID")
     print("Tecla 'q': salir")
 
-    receptor = ReceptorVideo(puerto=5000)
+    receptor       = ReceptorVideo(puerto=5000)
     receptor.iniciar()
 
-    detector_objs = DetectorObjetos()
+    detector_objs  = DetectorObjetos()
     detector_lanes = DetectorCarriles()
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 
     while True:
         ret, frame = receptor.leer()
+
+        # Sin frame: mantener ventana responsiva
         if not ret or frame is None:
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
+                break
             time.sleep(0.01)
             continue
 
-        # Percepción en paralelo
-        f_objs = executor.submit(detector_objs.procesar, frame)
-        f_lanes = executor.submit(detector_lanes.procesar, frame)
-        detecciones_objs = f_objs.result()
-        estado_carriles = f_lanes.result()
+        # ── Vista de pájaro (opcional) ────────────────────────────────────────
+        # frame_proc = birdseye.transformar(frame) if USAR_BIRDSEYE else frame
+        frame_proc = frame
 
-        # --- Leer sliders del tuner (velocidades y KP) ---
+        # ── Percepción en paralelo ────────────────────────────────────────────
+        f_objs  = executor.submit(detector_objs.procesar,  frame_proc)
+        f_lanes = executor.submit(detector_lanes.procesar, frame_proc)
+        detecciones_objs = f_objs.result()
+        estado_carriles  = f_lanes.result()
+
+        # ── Leer sliders del tuner ────────────────────────────────────────────
         vels = tuner.leer_sliders()
         VEL_CRUCERO = vels["vel_crucero"]
         VEL_CURVA   = vels["vel_curva"]
         VEL_BRUSCO  = vels["vel_brusco"]
-        kp = pid.kp   # Usamos la KP del PID, ajustable desde el tuner
 
+        # Propagar offset al detector (ajustable en vivo desde el tuner)
+        if "offset_carril" in vels:
+            detector_lanes.OFFSET_CARRIL = vels["offset_carril"]
 
-        error = estado_carriles.get("lateral_error", 0.0)   # ya es [-1.0 ... +1.0]
+        # ── Control PID ───────────────────────────────────────────────────────
+        error  = estado_carriles.get("lateral_error", 0.0)
+        angulo = pid.calcular(-error)   # servo_centro + salida_pid, saturado a [50,130]
 
-        error = estado_carriles.get("lateral_error", 0.0)
-        print(f"[DEBUG] error={error:.3f}  angulo={90 + kp * (-error):.1f}")
+        # ── Velocidad adaptativa ──────────────────────────────────────────────
+        vel = calcular_velocidad(error, VEL_CRUCERO, VEL_CURVA, VEL_BRUSCO)
 
-        angulo = 90 + kp * (-error)
-        angulo = int(max(50, min(130, angulo)))
-
-        # Velocidad adaptativa basada en el error normalizado
-        # Velocidad adaptativa
-        abs_err = abs(error)   # no error_norm
-
-        # Guardar estado para HUD
+        # ── Guardar estado para HUD ───────────────────────────────────────────
+        est = pid.estado()
         tuner.guardar_estado(error, angulo, vel,
-                             p=kp * error,
-                             i=0.0,
-                             d=0.0)
+                             p=est.get("P", 0.0),
+                             i=est.get("I", 0.0),
+                             d=est.get("D", 0.0))
 
-        # HUD en pantalla
-        cv2.putText(frame_anotado, f"Error: {error:.3f}", ...)
-        cv2.putText(frame_anotado, f"KP: {kp:.1f} -> Angulo: {angulo} deg", ...)
-
-        # Guardar estado para el HUD del tuner
-        # (El tuner espera error, angulo, velocidad, y términos PID; pasamos 0 para I y D)
-        tuner.guardar_estado(error_norm, angulo, vel,
-                             p=kp * error_norm,   # simulación del término P
-                             i=0.0,
-                             d=0.0)
-
-        # Enviar comando
+        # ── Enviar comando ────────────────────────────────────────────────────
         enviar_comando(angulo, vel)
 
-        # --- Visualización ---
+        # ── Visualización ─────────────────────────────────────────────────────
+        # Siempre anotamos sobre el frame original (no el transformado)
         frame_anotado = detector_objs.dibujar_debug(frame, detecciones_objs)
         frame_anotado = detector_lanes.dibujar_debug(frame_anotado, estado_carriles)
         frame_anotado = tuner.dibujar_hud(frame_anotado)
 
-        # Mostrar error y ángulo en la imagen
-        cv2.putText(frame_anotado, f"Error: {error_px:.1f} px (norm={error_norm:.2f})", 
+        cv2.putText(frame_anotado, f"Error: {error:+.3f}",
                     (10, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-        cv2.putText(frame_anotado, f"KP: {kp:.1f} -> Angulo: {angulo:.0f} deg", 
+        cv2.putText(frame_anotado, f"Kp={pid.kp:.1f} Ki={pid.ki:.2f} Kd={pid.kd:.1f}"
+                                   f"  ->  Servo: {angulo} deg",
                     (10, 150), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
-        cv2.imshow("Vision Vehiculo - Control P", frame_anotado)
+        cv2.imshow("Vision Vehiculo - Lineas Solidas", frame_anotado)
 
-        # --- Control de teclado ---
+        # ── Teclado ───────────────────────────────────────────────────────────
         key = cv2.waitKey(1) & 0xFF
         if key == ord('q'):
-            print("Salida solicitada por el usuario.")
+            print("[SISTEMA] Salida solicitada.")
             break
-        if key == ord('p'):
+        elif key == ord('p'):
             tuner.imprimir_config()
+        elif key == ord('r'):
+            pid.reset()
+            print("[PID] Integrador reiniciado.")
 
-    # Limpieza
+    # ── Limpieza ──────────────────────────────────────────────────────────────
+    enviar_comando(95, 0)   # dejar servo centrado y motor parado al salir
     receptor.detener()
     executor.shutdown(wait=False)
     cv2.destroyAllWindows()
     sock.close()
+    print("[SISTEMA] Apagado limpio.")
 
 if __name__ == "__main__":
     main()
